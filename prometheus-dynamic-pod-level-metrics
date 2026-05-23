@@ -1,0 +1,271 @@
+
+##### prerequisites  --> install the node_exporter on every node as daemon set for that we use below helm chart  #########
+## if you already installed please ignore (we only need node exporter we donot need prometheus and grafana inside the kubernetes cluster because already prometheus is running on the jump server and centralized grafana )
+
+kubectl create ns monitoring
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm install node-exporter prometheus-community/prometheus-node-exporter --namespace monitoring
+
+## check you only get the node_exporter pods (the count equvalent to the no of nodes present because it is running as daemon set)
+kubectl get pods -n monitoring 
+kubectl get svc -n monitoring 
+
+
+###### in normal AWS kubernetes cluster by default it deploys the kube-system-metrics on  (kube-system-metrics namespace)
+# --why we need kube-state-metrics --> It gives the metadata of the k8s pods (names,requests,limits of memory and cpu {not the Realtime memory and CPU})
+
+## if not installed use this
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+kubectl create namespace kube-state-metrics
+helm install kube-state-metrics prometheus-community/kube-state-metrics --namespace kube-state-metrics
+
+## you can expose this through LoadBalancer we can add this as static target in prometheus.yml
+kubectl patch svc kube-state-metrics -n kube-state-metrics -p '{"spec": {"type": "LoadBalancer"}}'
+
+
+
+
+
+## Run as root <--user ,if you are using kubectl Run as cron <--user
+
+
+🧱 1️⃣ Create the ServiceAccount, RBAC, and Static Token
+## why we need static token, bacause token expires if it dynamic, so thats why we create secret ,serviceAccount,clusterRole,and Rolebinding #################### this token will live until you delete the secret ##################### 
+
+## Save this file as prometheus-discovery.yaml and apply it to your cluster:
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-discovery
+  namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-discovery
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "nodes/proxy", "nodes/metrics", "endpoints", "services", "pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-discovery
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus-discovery
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-discovery
+    namespace: monitoring
+---
+# 🔒 Create a permanent (non-expiring) token
+apiVersion: v1
+kind: Secret
+metadata:
+  name: prometheus-discovery-token
+  namespace: monitoring
+  annotations:
+    kubernetes.io/service-account.name: prometheus-discovery
+type: kubernetes.io/service-account-token
+
+
+# Apply it:
+
+kubectl apply -f prometheus-discovery.yaml
+
+
+🔑 2️⃣ Retrieve the Static Token
+
+# Get the token from the secret:
+
+kubectl -n monitoring get secret prometheus-discovery-token -o jsonpath='{.data.token}' | base64 -d
+
+# You’ll get a long token like:
+
+##   sdfwefqfUHJiIsIscnR5cCI6IkpXVCscasfawfJ9...
+
+
+
+# 💾 3️⃣  Save Token on Your Jump Server
+
+# On your jump server (where Prometheus is running):
+
+sudo nano /etc/prometheus/token
+
+# Paste the token output above.
+
+# ✅ This token will never expire unless you delete the Secret or ServiceAccount.
+
+
+
+
+# 🌐 4️⃣ Get Your Kubernetes API Server Endpoint
+
+# Run this from any machine with kubectl access:
+
+kubectl cluster-info
+
+# (or run this)
+kubectl  config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}'
+
+
+# Example output:
+
+#### Kubernetes control plane is running at https://mycluster.eastus.cloudapp.azure.com:6443
+
+
+# Copy that API URL — we’ll use it below.
+
+
+# ⚙️ 5️⃣ Get cluster-ca cert for authenticating to every nodes because we need every pod metrics (i.e cpu and memory for every pod)
+
+kubectl  config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 --decode >cluster-ca.crt
+
+
+# copy it correct directory 
+
+sudo nano /etc/prometheus/cluster-ca.crt
+
+# Paste the token output above.
+
+
+# ⚙️ 5️⃣ Prometheus Configuration (on Jump Server)
+
+# Edit /apps/prometheus/prometheus.yml and add this full config:
+
+ cat prometheus.yml
+ nano /apps/prometheus/prometheus.yml
+#### paste the below one #########
+# my global config
+global:
+  scrape_interval: 15s # Set the scrape interval to every 15 seconds. Default is every 1 minute.
+  evaluation_interval: 15s # Evaluate rules every 15 seconds. The default is every 1 minute.
+  # scrape_timeout is set to the global default (10s).
+
+# Alertmanager configuration
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+          # - alertmanager:9093
+
+# Load rules once and periodically evaluate them according to the global 'evaluation_interval'.
+rule_files:
+  # - "first_rules.yml"
+  # - "second_rules.yml"
+
+# A scrape configuration containing exactly one endpoint to scrape:
+# Here it's Prometheus itself.
+scrape_configs:
+  # The job name is added as a label `job=<job_name>` to any timeseries scraped from this config.
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ['ip-address:9100','ip-address:9100','ip-address:9100','ip-address:9100','ip-address:9100','ip-address:9100']
+
+  - job_name: "rds_exporter"
+    static_configs:
+      - targets: ['ip-address:8081']
+
+  - job_name: "kube-state-metrics"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['ip-address:8080']
+
+  - job_name: "postgres_monitoring"
+    static_configs:
+      - targets: ['ip-address:9091']
+
+  ##################################################
+  # NODE EXPORTER (Node-level metrics)
+  ##################################################
+  - job_name: 'kubernetes-node-exporter'
+    kubernetes_sd_configs:
+      - role: node
+        api_server: https://<api-server-url>
+        bearer_token_file: /apps/prometheus/token
+        tls_config:
+          insecure_skip_verify: true
+
+    # node-exporter runs as a DaemonSet with a NodePort (e.g., 31000)
+    relabel_configs:
+      - action: replace
+        source_labels: [__address__]
+        regex: (.+):10250
+        # <--- Replace with your node-exporter NodePort below in replacement
+        replacement: ${1}:9100
+        target_label: __address__
+
+  ##################################################
+  # CADVISOR (Pod + container-level CPU/memory)
+  ##################################################
+  - job_name: 'kubernetes-cadvisor'
+    scheme: https
+    metrics_path: /metrics/cadvisor
+    ## the below two will loop for every node(we are not assigning static ips ,it will get dynamically)
+    # -------------------------------------------------------------
+    # 🔑 ADD THIS LINE for authentication during the SCRAE (401 fix)
+    # -------------------------------------------------------------
+    bearer_token_file: /apps/prometheus/token
+
+    # -------------------------------------------------------------
+    # 🔒 KEEP THIS BLOCK for TLS verification during the SCRAPE 
+    # (Fixes the previous x509 error)
+    # -------------------------------------------------------------
+    tls_config:
+      ca_file: /apps/prometheus/cluster-ca.crt
+      insecure_skip_verify: false
+
+    # -------------------------------------------------------------
+    # K8s Service Discovery config (used for target discovery, not scrape)
+    # -------------------------------------------------------------
+    kubernetes_sd_configs:
+      - role: node
+        api_server: #add api server url
+        bearer_token_file: /apps/prometheus/token
+        tls_config:
+          ca_file: /apps/prometheus/cluster-ca.crt
+          insecure_skip_verify: false
+    relabel_configs:
+      - action: replace
+        source_labels: [__address__]
+        regex: (.+):10250
+        replacement: ${1}:10250
+        target_label: __address__
+
+## important to note this is the configuration for cosmic the ipaddresses and clusterapi server ,cluster-ca certificate ,bearer tokens will change if cluster changes  ############################ here you got lot of errors ###############################
+
+🚀 6️⃣ Restart Prometheus
+
+sudo systemctl restart prometheus
+sudo systemctl status prometheus
+
+
+# Check the targets
+http://<jump-server-ip>:9090/targets
+
+
+# 🧪 7️⃣ Verify Metrics in Prometheus
+
+# search in prometheus ui
+http://<jump-server-ip>:9090/query
+
+| Metric Name                         | Meaning                              |
+| ----------------------------------- | ------------------------------------ |
+| `node_cpu_seconds_total`            | Node CPU usage                       |
+| `node_memory_MemAvailable_bytes`    | Node memory usage                    |
+| `container_cpu_usage_seconds_total` | Container CPU                        |
+| `container_memory_usage_bytes`      | Container memory                     |
+| `kube_pod_status_phase`             | Pod states (from kube-state-metrics) |
+
+
+
+
+
+
+
